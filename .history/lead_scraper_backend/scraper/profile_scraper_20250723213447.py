@@ -1,0 +1,136 @@
+from fastapi import FastAPI, HTTPException, Query
+from pydantic import BaseModel
+from playwright.sync_api import sync_playwright, TimeoutError
+import random
+import time
+import asyncio
+import threading
+from scraper.proxy_loader import fetch_proxies
+from pathlib import Path
+
+app = FastAPI()
+
+USER_AGENTS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+    "Mozilla/5.0 (X11; Linux x86_64)"
+]
+
+MAX_RETRIES = 3
+PROXY_REFRESH_INTERVAL = 600  # every 10 minutes
+PROXY_FILE_PATH = Path(__file__).parent / "proxies.txt"
+PROXY_POOL = []
+
+# Persist good proxies
+def save_working_proxy(proxy):
+    if not proxy:
+        return
+    if PROXY_FILE_PATH.exists():
+        with open(PROXY_FILE_PATH, "r") as f:
+            existing = set(line.strip() for line in f if line.strip())
+    else:
+        existing = set()
+    if proxy not in existing:
+        with open(PROXY_FILE_PATH, "a") as f:
+            f.write(proxy + "\n")
+
+# Refresh proxy pool periodically
+def start_proxy_refresher():
+    async def refresh():
+        global PROXY_POOL
+        while True:
+            try:
+                proxies = await fetch_proxies()
+                if proxies:
+                    PROXY_POOL = proxies
+                    print(f"🔄 Refreshed {len(PROXY_POOL)} proxies")
+            except Exception as e:
+                print(f"⚠️ Proxy refresh error: {e}")
+            await asyncio.sleep(PROXY_REFRESH_INTERVAL)
+
+    threading.Thread(target=lambda: asyncio.run(refresh()), daemon=True).start()
+
+# Initial load
+PROXY_POOL = asyncio.run(fetch_proxies())
+start_proxy_refresher()
+
+def scrape_public_profile(url):
+    for attempt in range(1, MAX_RETRIES + 1):
+        proxy = random.choice(PROXY_POOL) if PROXY_POOL else None
+        user_agent = random.choice(USER_AGENTS)
+        delay = random.uniform(2.5, 5.0)
+
+        print(f"🧪 Attempt {attempt}/{MAX_RETRIES}: {url} via proxy {proxy or 'NO PROXY'}")
+
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True)
+                context = browser.new_context(
+                    user_agent=user_agent,
+                    locale="en-US",
+                    viewport={"width": 1280, "height": 720},
+                    timezone_id="America/New_York",
+                    proxy={"server": proxy} if proxy else None
+                )
+                page = context.new_page()
+
+                # Inject stealth-like JS
+                page.add_init_script("""
+                    Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+                    window.chrome = { runtime: {} };
+                    Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3] });
+                    Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
+                """)
+
+                page.goto(url, timeout=60000)
+                time.sleep(delay)
+
+                # Block or CAPTCHA detection
+                if any(x in page.url for x in ["captcha", "checkpoint", "challenge", "security-check"]):
+                    raise Exception("⚠️ CAPTCHA or block page detected")
+
+                # Scrape
+                try:
+                    name = page.locator("h1").inner_text(timeout=5000).strip()
+                except TimeoutError:
+                    name = "Unknown"
+
+                try:
+                    headline = page.locator("div.text-body-medium.break-words").first.inner_text(timeout=5000).strip()
+                except TimeoutError:
+                    headline = ""
+
+                save_working_proxy(proxy)
+
+                return {
+                    "name": name,
+                    "headline": headline,
+                    "linkedin": url
+                }
+
+        except Exception as e:
+            print(f"❌ Attempt {attempt} failed: {e}")
+            time.sleep(2)
+
+        finally:
+            try:
+                context.close()
+                browser.close()
+            except:
+                pass
+
+    print(f"⛔ All {MAX_RETRIES} attempts failed for: {url}")
+    return {
+        "name": "Unknown",
+        "headline": "",
+        "linkedin": url
+    }
+
+class ScrapeRequest(BaseModel):
+    url: str
+
+@app.post("/scrape")
+def scrape_endpoint(payload: ScrapeRequest):
+    if not payload.url.startswith("https://www.linkedin.com/in/"):
+        raise HTTPException(status_code=400, detail="Invalid LinkedIn profile URL")
+    return scrape_public_profile(payload.url)
